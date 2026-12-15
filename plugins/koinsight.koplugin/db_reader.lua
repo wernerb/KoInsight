@@ -1,8 +1,11 @@
 local SQ3 = require("lua-ljsqlite3/init")
 local DataStorage = require("datastorage")
 local logger = require("logger")
+local md5 = require("ffi/sha2").md5
+local util = require("util")
 
 local db_location = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
+local checkpoint_path = DataStorage:getSettingsDir() .. "/koinsight-days-v1.txt"
 
 local KoInsightDbReader = {}
 
@@ -100,21 +103,16 @@ function KoInsightDbReader.bookData()
   return books
 end
 
-function get_md5_by_id(books, target_id)
-  for _, book in ipairs(books) do
-    if book.id == target_id then
-      return book.md5
-    end
-  end
-  return nil
-end
-
 local function flush_statistics_to_db()
   local ok, ReaderUI = pcall(require, "apps/reader/readerui")
-  if not ok or not ReaderUI or not ReaderUI.instance then return end
+  if not ok or not ReaderUI or not ReaderUI.instance then
+    return
+  end
   local ui = ReaderUI.instance
   if ui and ui.statistics and ui.statistics.is_doc then
-    local ok_flush, err = pcall(function() ui.statistics:insertDB() end)
+    local ok_flush, err = pcall(function()
+      ui.statistics:insertDB()
+    end)
     if ok_flush then
       logger.info("[KoInsight] Flushed statistics to DB before sync")
     else
@@ -123,39 +121,86 @@ local function flush_statistics_to_db()
   end
 end
 
-function KoInsightDbReader.progressData()
-  flush_statistics_to_db()
-  local conn = SQ3.open(db_location)
-  local result, rows = conn:exec("SELECT * FROM page_stat_data")
-  local results = {}
-
-  local book_data = KoInsightDbReader.bookData()
-
-  local device_id = G_reader_settings:readSetting("device_id")
-
-  for i = 1, rows do
-    local book_id = tonumber(result[1][i])
-    local book_md5 = get_md5_by_id(book_data, book_id)
-
-    if book_md5 == nil then
-      logger.warn("[KoInsight] Book MD5 not found in book data:" .. book_id)
-      goto continue
+-- A last-sync timestamp misses edits and backfilled sessions. Compare one
+-- digest per UTC day instead. Resending a day is safe: the server upserts by
+-- device, book hash, page and start time. Only changed days become Lua tables.
+local function readProgress(conn, server_url, device_id, incremental)
+  local previous = util.readFromFile(checkpoint_path) or ""
+  local scope = md5(server_url .. "\0" .. device_id) .. "\n"
+  local known = {}
+  if incremental and previous:sub(1, #scope) == scope then
+    for day, digest in previous:gmatch("\n(%-?%d+) (%x+)") do
+      known[day] = digest
     end
-
-    table.insert(results, {
-      page = tonumber(result[2][i]),
-      start_time = tonumber(result[3][i]),
-      duration = tonumber(result[4][i]),
-      total_pages = tonumber(result[5][i]),
-      book_md5 = book_md5,
-      device_id = device_id,
-    })
-
-    ::continue::
   end
 
+  -- Keep the summaries and rows in the same SQLite snapshot, even if a
+  -- statistics flush happens while preparing the upload.
+  conn:exec("BEGIN")
+  local days = conn:prepare([[
+    SELECT day, group_concat(entry, '|') FROM (
+      SELECT s.start_time / 86400 AS day,
+             printf('%s:%s:%s:%s:%s', b.md5, s.page, s.start_time, s.duration, s.total_pages) AS entry
+      FROM page_stat_data s JOIN book b ON b.id = s.id_book
+      WHERE b.md5 IS NOT NULL
+      ORDER BY s.start_time, b.md5, s.page
+    ) GROUP BY day ORDER BY day
+  ]])
+  local changed, lines = {}, { scope }
+  for row in days:rows() do
+    local day = tostring(tonumber(row[1]))
+    local digest = md5(row[2])
+    lines[#lines + 1] = day .. " " .. digest .. "\n"
+    if known[day] ~= digest then
+      changed[#changed + 1] = day
+    end
+  end
+  days:close()
+
+  local results = {}
+  if #changed > 0 then
+    local query = [[
+      SELECT b.md5, s.page, s.start_time, s.duration, s.total_pages
+      FROM page_stat_data s JOIN book b ON b.id = s.id_book
+      WHERE b.md5 IS NOT NULL
+    ]]
+    if next(known) then
+      query = query .. " AND s.start_time / 86400 IN (" .. table.concat(changed, ",") .. ")"
+    end
+    local stats = conn:prepare(query)
+    for row in stats:rows() do
+      results[#results + 1] = {
+        book_md5 = row[1],
+        page = tonumber(row[2]),
+        start_time = tonumber(row[3]),
+        duration = tonumber(row[4]),
+        total_pages = tonumber(row[5]),
+        device_id = device_id,
+      }
+    end
+    stats:close()
+  end
+  local current = table.concat(lines)
+  return results, current ~= previous and current or nil
+end
+
+function KoInsightDbReader.progressData(server_url, device_id, incremental)
+  flush_statistics_to_db()
+  local conn = SQ3.open(db_location, "ro")
+  local ok, stats, checkpoint = pcall(readProgress, conn, server_url, device_id, incremental)
   conn:close()
-  return results
+  if not ok then
+    error(stats)
+  end
+  return stats, checkpoint
+end
+
+function KoInsightDbReader.saveCheckpoint(checkpoint)
+  local tmp = checkpoint_path .. ".tmp"
+  if not util.writeToFile(checkpoint, tmp) or not os.rename(tmp, checkpoint_path) then
+    logger.warn("[KoInsight] Could not save sync checkpoint; will retry on next sync")
+    os.remove(tmp)
+  end
 end
 
 return KoInsightDbReader
