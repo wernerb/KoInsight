@@ -130,6 +130,11 @@ The KoInsight plugin syncs your reading statistics from KOReader to KoInsight.
 
 Reload the KoInsight web dashboard. If everything went well (🤞), your data should appear.
 
+With **Sync on suspend** enabled, the first sync sends all reading statistics.
+Later syncs send page statistics only for days that changed, including edits to older sessions.
+Book metadata and annotations for the current book still sync even when no pages changed.
+Use **Synchronize data** to resend the full history, for example after restoring a server backup.
+
 ### Manual Upload: `statistics.sqlite`
 1. Open a file manager on your KOReader device.
 1. Navigate to the `KOReader/settings/` folder.

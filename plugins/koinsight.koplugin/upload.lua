@@ -50,7 +50,7 @@ function send_device_data(server_url, silent)
   end
 end
 
-function send_statistics_data(server_url, silent)
+function send_statistics_data(server_url, silent, incremental)
   local url = server_url .. API_UPLOAD_LOCATION
 
   -- Get annotations from currently opened book
@@ -65,8 +65,11 @@ function send_statistics_data(server_url, silent)
     logger.info("[KoInsight] Syncing", annotation_count, "annotations")
   end
 
+  local device_id = G_reader_settings:readSetting("device_id")
+  local stats, checkpoint = KoInsightDbReader.progressData(server_url, device_id, incremental)
   local body = {
-    stats = KoInsightDbReader.progressData(),
+    stats = stats,
+    device_id = device_id, -- Attribute books and annotations even when stats is empty.
     books = KoInsightDbReader.bookData(),
     annotations = annotations,
     version = const.VERSION,
@@ -75,6 +78,9 @@ function send_statistics_data(server_url, silent)
   body = JSON.encode(body)
 
   local ok, response = callApi("POST", url, get_headers(body), body)
+  if ok and checkpoint then
+    KoInsightDbReader.saveCheckpoint(checkpoint)
+  end
 
   if not silent then
     if ok then
@@ -241,7 +247,7 @@ function KoInsightUpload.syncCurrentBook(server_url, silent)
   end
 
   send_device_data(server_url, silent)
-  send_statistics_data(server_url, silent)
+  send_statistics_data(server_url, silent, true)
 end
 
 -- Sync all books (stats + all book annotations)
